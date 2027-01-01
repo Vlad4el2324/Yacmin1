@@ -7,6 +7,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -23,6 +27,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.zip.ZipInputStream
+import kotlin.math.sqrt
 
 class AssistantService : Service() {
     private var speech: SpeechService? = null
@@ -30,6 +35,7 @@ class AssistantService : Service() {
     private var waiting = false
     private var request = 0
     private var last = ""
+    private var said = ""
     private val handler = Handler(Looper.getMainLooper())
     private val modelUrl = "https://alphacephei.com/vosk/models/vosk-model-small-uk-v3-small.zip"
     private val modelDir = "vosk-model-small-uk-v3-small"
@@ -38,6 +44,17 @@ class AssistantService : Service() {
         last = ""
         speech?.reset()
         handle(t)
+    }
+
+    private val shake = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val x = e.values[0]
+            val y = e.values[1]
+            val z = e.values[2]
+            val force = sqrt(x * x + y * y + z * z) / SensorManager.GRAVITY_EARTH
+            if (force > 2.2f && tts?.isSpeaking == true) stopTalking()
+        }
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -61,24 +78,28 @@ class AssistantService : Service() {
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         if (tts != null) return START_STICKY
 
+        val sm = getSystemService(SENSOR_SERVICE) as SensorManager
+        sm.registerListener(shake, sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER), SensorManager.SENSOR_DELAY_GAME)
+
         tts = TextToSpeech(this) {
             tts?.language = Locale("uk", "UA")
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(id: String?) {}
-                override fun onError(id: String?) { resume(id) }
-                override fun onDone(id: String?) { resume(id) }
+                override fun onError(id: String?) { resume() }
+                override fun onDone(id: String?) { resume() }
             })
         }
         Thread { load() }.start()
         return START_STICKY
     }
 
-    private fun resume(id: String?) {
-        if (id != "p") return
-        handler.post {
+    private fun resume() {
+        handler.postDelayed({
+            handler.removeCallbacks(finish)
+            last = ""
             speech?.reset()
             speech?.setPause(false)
-        }
+        }, 300)
     }
 
     private fun load() {
@@ -117,10 +138,7 @@ class AssistantService : Service() {
         override fun onPartialResult(h: String?) {
             val text = JSONObject(h ?: "{}").optString("partial")
             if (tts?.isSpeaking == true) {
-                if (isStop(text)) {
-                    stopTalking()
-                    speech?.reset()
-                }
+                if (isStop(text) && !said.contains("стоп")) stopTalking()
                 return
             }
             if (text.isBlank() || text == last) return
@@ -138,7 +156,7 @@ class AssistantService : Service() {
         override fun onTimeout() {}
     }
 
-    private fun isStop(text: String) = text.contains("стоп")
+    private fun isStop(text: String) = text.split(" ").contains("стоп")
 
     private fun stopTalking() {
         request++
@@ -146,16 +164,16 @@ class AssistantService : Service() {
         last = ""
         handler.removeCallbacks(finish)
         tts?.stop()
+        speech?.reset()
         speech?.setPause(false)
     }
 
     private fun handle(text: String) {
-        if (text.isBlank()) return
+        if (text.isBlank() || tts?.isSpeaking == true) return
         if (isStop(text)) {
             stopTalking()
             return
         }
-        if (tts?.isSpeaking == true) return
         if (waiting) {
             waiting = false
             ask(text)
@@ -205,12 +223,14 @@ class AssistantService : Service() {
 
     private fun say(t: String, pause: Boolean = false) {
         handler.post {
+            said = t.lowercase()
             if (pause) speech?.setPause(true)
-            tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, if (pause) "p" else "a")
+            tts?.speak(t, TextToSpeech.QUEUE_FLUSH, null, "y")
         }
     }
 
     override fun onDestroy() {
+        (getSystemService(SENSOR_SERVICE) as SensorManager).unregisterListener(shake)
         handler.removeCallbacks(finish)
         speech?.shutdown()
         tts?.shutdown()
