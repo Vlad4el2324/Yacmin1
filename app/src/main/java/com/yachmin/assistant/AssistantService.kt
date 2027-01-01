@@ -3,6 +3,7 @@ package com.yachmin.assistant
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -28,18 +29,34 @@ class AssistantService : Service() {
     private var tts: TextToSpeech? = null
     private var waiting = false
     private var request = 0
+    private var last = ""
     private val handler = Handler(Looper.getMainLooper())
     private val modelUrl = "https://alphacephei.com/vosk/models/vosk-model-small-uk-v3-small.zip"
     private val modelDir = "vosk-model-small-uk-v3-small"
+    private val finish = Runnable {
+        val t = last
+        last = ""
+        speech?.reset()
+        handle(t)
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "stop") {
+            stopTalking()
+            return START_STICKY
+        }
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(NotificationChannel("y", "Асистент", NotificationManager.IMPORTANCE_LOW))
+        val pi = PendingIntent.getService(
+            this, 0, Intent(this, AssistantService::class.java).setAction("stop"),
+            PendingIntent.FLAG_IMMUTABLE
+        )
         val n = Notification.Builder(this, "y")
             .setContentTitle("Ячмінь слухає")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .addAction(Notification.Action.Builder(null, "Стоп", pi).build())
             .build()
         startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         if (tts != null) return START_STICKY
@@ -99,9 +116,21 @@ class AssistantService : Service() {
     private val listener = object : RecognitionListener {
         override fun onPartialResult(h: String?) {
             val text = JSONObject(h ?: "{}").optString("partial")
-            if (isStop(text) && tts?.isSpeaking == true) stopTalking()
+            if (tts?.isSpeaking == true) {
+                if (isStop(text)) {
+                    stopTalking()
+                    speech?.reset()
+                }
+                return
+            }
+            if (text.isBlank() || text == last) return
+            last = text
+            handler.removeCallbacks(finish)
+            handler.postDelayed(finish, 800)
         }
         override fun onResult(h: String?) {
+            handler.removeCallbacks(finish)
+            last = ""
             handle(JSONObject(h ?: "{}").optString("text"))
         }
         override fun onFinalResult(h: String?) {}
@@ -109,12 +138,15 @@ class AssistantService : Service() {
         override fun onTimeout() {}
     }
 
-    private fun isStop(text: String) = text.split(" ").contains("стоп")
+    private fun isStop(text: String) = text.contains("стоп")
 
     private fun stopTalking() {
         request++
         waiting = false
+        last = ""
+        handler.removeCallbacks(finish)
         tts?.stop()
+        speech?.setPause(false)
     }
 
     private fun handle(text: String) {
@@ -157,7 +189,7 @@ class AssistantService : Service() {
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("x-goog-api-key", key)
             conn.doOutput = true
-            val part = JSONObject().put("text", "Відповідай українською, коротко, без посилань. $q")
+            val part = JSONObject().put("text", "Відповідай українською, одним-двома реченнями, без посилань. $q")
             val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(part))))
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = conn.responseCode
@@ -179,6 +211,7 @@ class AssistantService : Service() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(finish)
         speech?.shutdown()
         tts?.shutdown()
         super.onDestroy()
