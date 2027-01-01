@@ -152,21 +152,32 @@ class AssistantService : Service() {
             handle(JSONObject(h ?: "{}").optString("text"))
         }
         override fun onFinalResult(h: String?) {}
-        override fun onError(e: Exception?) {}
-        override fun onTimeout() {}
+                override fun onError(e: Exception?) {
+            handler.postDelayed({
+                speech?.stop()
+                speech?.startListening(this)
+            }, 500)
+        }
+        override fun onTimeout() {
+            speech?.stop()
+            speech?.startListening(this)
+        }
     }
 
     private fun isStop(text: String) = text.split(" ").contains("стоп")
 
-    private fun stopTalking() {
+        private fun stopTalking() {
         request++
         waiting = false
         last = ""
+        said = ""
         handler.removeCallbacks(finish)
         tts?.stop()
-        speech?.reset()
-        speech?.setPause(false)
-    }
+        handler.postDelayed({
+            speech?.stop()
+            speech?.startListening(listener)
+        }, 400)
+        }
 
     private fun handle(text: String) {
         if (text.isBlank() || tts?.isSpeaking == true) return
