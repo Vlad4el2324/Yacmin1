@@ -32,18 +32,24 @@ import kotlin.math.sqrt
 class AssistantService : Service() {
     private var speech: SpeechService? = null
     private var tts: TextToSpeech? = null
-    private var waiting = false
+    private var active = false
     private var request = 0
     private var last = ""
     private var said = ""
+    private var history = JSONArray()
     private val handler = Handler(Looper.getMainLooper())
     private val modelUrl = "https://alphacephei.com/vosk/models/vosk-model-small-uk-v3-small.zip"
     private val modelDir = "vosk-model-small-uk-v3-small"
+
     private val finish = Runnable {
         val t = last
         last = ""
         speech?.reset()
         handle(t)
+    }
+    private val sleep = Runnable {
+        active = false
+        history = JSONArray()
     }
 
     private val shake = object : SensorEventListener {
@@ -95,11 +101,21 @@ class AssistantService : Service() {
 
     private fun resume() {
         handler.postDelayed({
-            handler.removeCallbacks(finish)
-            last = ""
-            speech?.reset()
-            speech?.setPause(false)
+            if (tts?.isSpeaking != true) listen()
         }, 300)
+    }
+
+    private fun listen() {
+        handler.removeCallbacks(finish)
+        last = ""
+        speech?.stop()
+        speech?.startListening(listener)
+        if (active) startSleep()
+    }
+
+    private fun startSleep() {
+        handler.removeCallbacks(sleep)
+        handler.postDelayed(sleep, 7000)
     }
 
     private fun load() {
@@ -143,6 +159,7 @@ class AssistantService : Service() {
             }
             if (text.isBlank() || text == last) return
             last = text
+            handler.removeCallbacks(sleep)
             handler.removeCallbacks(finish)
             handler.postDelayed(finish, 800)
         }
@@ -152,64 +169,63 @@ class AssistantService : Service() {
             handle(JSONObject(h ?: "{}").optString("text"))
         }
         override fun onFinalResult(h: String?) {}
-                override fun onError(e: Exception?) {
-            handler.postDelayed({
-                speech?.stop()
-                speech?.startListening(this)
-            }, 500)
+        override fun onError(e: Exception?) {
+            handler.postDelayed({ listen() }, 500)
         }
-        override fun onTimeout() {
-            speech?.stop()
-            speech?.startListening(this)
-        }
+        override fun onTimeout() { listen() }
     }
 
     private fun isStop(text: String) = text.split(" ").contains("стоп")
 
-        private fun stopTalking() {
+    private fun stopTalking() {
         request++
-        waiting = false
-        last = ""
+        active = true
         said = ""
-        handler.removeCallbacks(finish)
         tts?.stop()
-        handler.postDelayed({
-            speech?.stop()
-            speech?.startListening(listener)
-        }, 400)
-        }
+        handler.postDelayed({ listen() }, 400)
+    }
 
     private fun handle(text: String) {
-        if (text.isBlank() || tts?.isSpeaking == true) return
-        if (isStop(text)) {
-            stopTalking()
-            return
-        }
-        if (waiting) {
-            waiting = false
-            ask(text)
+        if (tts?.isSpeaking == true) return
+        if (text.isBlank()) {
+            if (active) startSleep()
             return
         }
         val wake = getSharedPreferences("y", MODE_PRIVATE)
             .getString("wake", "братан")!!.trim().lowercase()
         val i = text.indexOf(wake)
-        if (i < 0) return
-        val cmd = text.substring(i + wake.length).trim()
-        if (cmd.isEmpty()) {
-            waiting = true
-            say("Слухаю", true)
-        } else ask(cmd)
+        if (!active && i < 0) return
+        if (isStop(text)) {
+            stopTalking()
+            return
+        }
+        val cmd = if (i < 0) text else text.substring(i + wake.length).trim()
+        active = true
+        handler.removeCallbacks(sleep)
+        if (cmd.isEmpty()) say("Слухаю", true) else ask(cmd)
     }
+
+    private fun message(role: String, text: String) = JSONObject()
+        .put("role", role)
+        .put("parts", JSONArray().put(JSONObject().put("text", text)))
 
     private fun ask(q: String) {
         val id = ++request
+        history.put(message("user", q))
+        while (history.length() > 11) history.remove(0)
+        val contents = JSONArray(history.toString())
         Thread {
-            val r = gemini(q)
-            handler.post { if (id == request) say(r) }
+            val r = gemini(contents)
+            handler.post {
+                if (id == request) {
+                    if (r != null) history.put(message("model", r))
+                    say(r ?: "Не вдалося отримати відповідь")
+                }
+            }
         }.start()
     }
 
-    private fun gemini(q: String): String {
+    private fun gemini(contents: JSONArray): String? {
         return try {
             val key = getSharedPreferences("y", MODE_PRIVATE).getString("key", "")!!.trim()
             val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent")
@@ -218,17 +234,19 @@ class AssistantService : Service() {
             conn.setRequestProperty("Content-Type", "application/json")
             conn.setRequestProperty("x-goog-api-key", key)
             conn.doOutput = true
-            val part = JSONObject().put("text", "Відповідай українською, одним-двома реченнями, без посилань. $q")
-            val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(part))))
+            val rule = JSONObject().put("text", "Відповідай українською, одним-двома реченнями, без посилань.")
+            val body = JSONObject()
+                .put("system_instruction", JSONObject().put("parts", JSONArray().put(rule)))
+                .put("contents", contents)
             conn.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = conn.responseCode
-            if (code != 200) return "Помилка Gemini, код $code"
+            if (code != 200) return null
             val resp = conn.inputStream.bufferedReader().readText()
             JSONObject(resp).getJSONArray("candidates").getJSONObject(0)
                 .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
                 .getString("text").replace("*", "")
         } catch (e: Exception) {
-            "Не вдалося отримати відповідь"
+            null
         }
     }
 
@@ -243,6 +261,7 @@ class AssistantService : Service() {
     override fun onDestroy() {
         (getSystemService(SENSOR_SERVICE) as SensorManager).unregisterListener(shake)
         handler.removeCallbacks(finish)
+        handler.removeCallbacks(sleep)
         speech?.shutdown()
         tts?.shutdown()
         super.onDestroy()
